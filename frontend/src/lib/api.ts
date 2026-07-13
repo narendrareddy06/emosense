@@ -1,10 +1,10 @@
+import { supabase } from "./supabase";
+
 /**
  * EmoSense API Client
  * ===================
  * Typed functions for communicating with the FastAPI backend.
- *
- * All API calls go through this module — the frontend never calls
- * external AI services directly.
+ * Automatically appends the Supabase active session JWT to all headers.
  *
  * Base URL: VITE_API_URL env var (defaults to http://localhost:8000)
  */
@@ -30,16 +30,35 @@ export interface HistoryMessage {
 }
 
 export interface ChatPayload {
+  session_id: string;
   emotion: string;
   confidence: number;
   message: string;
-  history: HistoryMessage[];
+  history?: HistoryMessage[];
 }
 
 export interface ChatResult {
   reply: string;
   timestamp: string;
   emotion: string;
+}
+
+export interface SessionResponse {
+  id: string;
+  user_id: string;
+  initial_emotion: string;
+  confidence: number;
+  started_at: string;
+  ended_at?: string;
+}
+
+export interface EndSessionResult {
+  id: string;
+  ended_at: string;
+  summary: string;
+  reflection: string;
+  recommendations: string;
+  crisis_detected: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -59,6 +78,19 @@ export class ApiError extends Error {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+async function getHeaders(): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+
+  // Append JWT token if logged in
+  const { data } = await supabase.auth.getSession();
+  if (data?.session?.access_token) {
+    headers["Authorization"] = `Bearer ${data.session.access_token}`;
+  }
+  return headers;
+}
 
 async function handleResponse<T>(res: Response): Promise<T> {
   if (res.ok) {
@@ -81,19 +113,21 @@ async function handleResponse<T>(res: Response): Promise<T> {
 
 /**
  * Send an image blob to POST /detect-emotion.
- *
- * @param imageBlob  Raw image data captured from the webcam canvas.
- * @returns          Detected emotion label, confidence, and per-class probabilities.
- * @throws           ApiError(400) when no face is found.
- * @throws           ApiError(422) when the image cannot be decoded.
- * @throws           ApiError(503) when the model is not loaded.
  */
 export async function detectEmotion(imageBlob: Blob): Promise<EmotionResult> {
   const form = new FormData();
   form.append("image", imageBlob, "capture.jpg");
 
+  // Fetch token manually for multipart requests
+  const headers: Record<string, string> = {};
+  const { data } = await supabase.auth.getSession();
+  if (data?.session?.access_token) {
+    headers["Authorization"] = `Bearer ${data.session.access_token}`;
+  }
+
   const res = await fetch(`${BASE_URL}/detect-emotion`, {
     method: "POST",
+    headers,
     body: form,
   });
 
@@ -101,21 +135,110 @@ export async function detectEmotion(imageBlob: Blob): Promise<EmotionResult> {
 }
 
 /**
+ * Create a new conversation session in the database.
+ */
+export async function createSession(
+  initialEmotion: string,
+  confidence: number
+): Promise<SessionResponse> {
+  const headers = await getHeaders();
+  const res = await fetch(`${BASE_URL}/sessions`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      initial_emotion: initialEmotion,
+      confidence,
+    }),
+  });
+
+  return handleResponse<SessionResponse>(res);
+}
+
+/**
+ * End a conversation session and generate AI summary/reflection.
+ */
+export async function endSession(session_id: string): Promise<EndSessionResult> {
+  const headers = await getHeaders();
+  const res = await fetch(`${BASE_URL}/sessions/${session_id}/end`, {
+    method: "POST",
+    headers,
+  });
+
+  return handleResponse<EndSessionResult>(res);
+}
+
+/**
+ * Get details of a single session (including past messages).
+ */
+export async function getSessionDetails(session_id: string): Promise<any> {
+  const headers = await getHeaders();
+  const res = await fetch(`${BASE_URL}/sessions/${session_id}`, {
+    method: "GET",
+    headers,
+  });
+
+  return handleResponse<any>(res);
+}
+
+/**
+ * Retrieve all past conversation sessions for the logged-in user.
+ */
+export async function getSessions(): Promise<SessionResponse[]> {
+  const headers = await getHeaders();
+  const res = await fetch(`${BASE_URL}/sessions`, {
+    method: "GET",
+    headers,
+  });
+
+  return handleResponse<SessionResponse[]>(res);
+}
+
+/**
  * Send a chat message to POST /chat.
- *
- * Pass message = "__GREETING__" to request the opening AI message without
- * any user text (used immediately after emotion detection).
- *
- * @param payload  emotion, confidence, message, and full conversation history.
- * @returns        AI reply text, UTC timestamp, and echoed emotion.
- * @throws         ApiError(502) when Gemini is unavailable.
  */
 export async function sendChat(payload: ChatPayload): Promise<ChatResult> {
+  const headers = await getHeaders();
   const res = await fetch(`${BASE_URL}/chat`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify(payload),
   });
 
   return handleResponse<ChatResult>(res);
+}
+
+/**
+ * Transcribe an audio blob using Sarvam AI.
+ */
+export async function transcribeVoice(audioBlob: Blob): Promise<{ success: boolean; text: string }> {
+  const form = new FormData();
+  form.append("audio", audioBlob, "voice.wav");
+
+  const headers: Record<string, string> = {};
+  const { data } = await supabase.auth.getSession();
+  if (data?.session?.access_token) {
+    headers["Authorization"] = `Bearer ${data.session.access_token}`;
+  }
+
+  const res = await fetch(`${BASE_URL}/voice/transcribe`, {
+    method: "POST",
+    headers,
+    body: form,
+  });
+
+  return handleResponse<{ success: boolean; text: string }>(res);
+}
+
+/**
+ * Synthesize text into speech base64 audio using Sarvam AI.
+ */
+export async function synthesizeVoice(text: string, speaker: string = "meera"): Promise<{ success: boolean; audio_base64: string }> {
+  const headers = await getHeaders();
+  const res = await fetch(`${BASE_URL}/voice/synthesize`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ text, speaker }),
+  });
+
+  return handleResponse<{ success: boolean; audio_base64: string }>(res);
 }

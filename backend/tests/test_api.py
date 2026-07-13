@@ -31,7 +31,29 @@ from fastapi.testclient import TestClient
 # Ensure backend root is on sys.path when running pytest from the project root
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from app.main import app  # noqa: E402  (after sys.path tweak)
+from app.main import app  # noqa: E402
+from app.core.dependencies import get_current_user, get_supabase_service, AuthUser
+
+# ── Mock Authentication & Supabase Service for Integration Tests ───────────
+
+class MockAuthUser:
+    id = "d3b07384-d113-4ec2-a5d5-0f814b41b464"
+    token = "mock_token"
+
+def mock_get_current_user() -> AuthUser:
+    return MockAuthUser()  # type: ignore
+
+class MockSupabaseService:
+    def get_messages(self, user_token, session_id):
+        return []
+    def save_message(self, user_token, session_id, sender, message):
+        return {"id": "msg_id", "sender": sender, "message": message, "created_at": "2026-07-12T00:00:00Z"}
+
+def mock_get_supabase_service():
+    return MockSupabaseService()
+
+app.dependency_overrides[get_current_user] = mock_get_current_user
+app.dependency_overrides[get_supabase_service] = mock_get_supabase_service
 
 client = TestClient(app)
 
@@ -169,8 +191,14 @@ def test_detect_emotion_with_face():
 
 def test_chat_endpoint():
     """POST /chat returns HTTP 200 with a non-empty reply."""
-    payload = {"emotion": "happy", "message": "I feel great today!"}
-    response = client.post("/chat", json=payload)
+    payload = {
+        "session_id": "d3b07384-d113-4ec2-a5d5-0f814b41b464",
+        "emotion": "Happy",
+        "confidence": 90.0,
+        "message": "I feel great today!",
+    }
+    headers = {"Authorization": "Bearer mock_token"}
+    response = client.post("/chat", json=payload, headers=headers)
     assert response.status_code == 200
     body = response.json()
     assert "reply" in body

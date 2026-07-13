@@ -16,7 +16,9 @@ import { Navbar } from "@/components/emosense/Navbar";
 import { ProgressRing } from "@/components/emosense/ProgressRing";
 import { EmotionBadge } from "@/components/emosense/EmotionBadge";
 import { Button } from "@/components/ui/button";
-import { detectEmotion, ApiError, type EmotionResult } from "@/lib/api";
+import { detectEmotion, createSession, ApiError, type EmotionResult } from "@/lib/api";
+import { supabase } from "@/lib/supabase";
+import { toast } from "sonner";
 
 export const Route = createFileRoute("/session")({
   head: () => ({
@@ -32,12 +34,6 @@ export const Route = createFileRoute("/session")({
   component: SessionPage,
 });
 
-// Phase state machine
-// permission → countdown → capturing → analyzing → ready
-//           ↓                                          ↓
-//         denied                                   (navigate)
-//                                   ↓
-//                               error (retry → permission)
 type Phase =
   | "permission"
   | "countdown"
@@ -49,12 +45,28 @@ type Phase =
 
 function SessionPage() {
   const navigate = useNavigate();
+  const [authChecking, setAuthChecking] = useState(true);
+  const [isAuthed, setIsAuthed] = useState(false);
+
+  // Protect route
+  useEffect(() => {
+    supabase.auth.getSession().then(({ data: { session } }) => {
+      if (!session) {
+        toast.info("Please sign in or sign up to begin a session.");
+        navigate({ to: "/auth" });
+      } else {
+        setIsAuthed(true);
+      }
+      setAuthChecking(false);
+    });
+  }, [navigate]);
 
   const [phase, setPhase] = useState<Phase>("permission");
   const [count, setCount] = useState(3);
   const [progress, setProgress] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [result, setResult] = useState<EmotionResult | null>(null);
+  const [sessionCreating, setSessionCreating] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -73,7 +85,6 @@ function SessionPage() {
         videoRef.current.srcObject = stream;
         await videoRef.current.play();
       }
-      // Kick off the countdown immediately after camera is ready
       setCount(3);
       setPhase("countdown");
     } catch {
@@ -86,7 +97,6 @@ function SessionPage() {
     streamRef.current = null;
   }, []);
 
-  // Stop camera whenever we leave an active-camera phase
   useEffect(() => {
     if (phase !== "countdown" && phase !== "capturing" && phase !== "analyzing") {
       stopCamera();
@@ -122,7 +132,6 @@ function SessionPage() {
         return;
       }
 
-      // Draw current video frame to canvas
       canvas.width = video.videoWidth || 640;
       canvas.height = video.videoHeight || 480;
       const ctx = canvas.getContext("2d");
@@ -133,7 +142,6 @@ function SessionPage() {
       }
       ctx.drawImage(video, 0, 0);
 
-      // Convert to Blob (JPEG for smaller size)
       const blob = await new Promise<Blob | null>((res) =>
         canvas.toBlob(res, "image/jpeg", 0.92)
       );
@@ -143,7 +151,6 @@ function SessionPage() {
         return;
       }
 
-      // Animate progress while the API call is in-flight
       let v = 0;
       const progressId = setInterval(() => {
         v += 0.03 + Math.random() * 0.025;
@@ -172,10 +179,7 @@ function SessionPage() {
     }
 
     capture();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase]);
-
-  // ── Retry handler ─────────────────────────────────────────────────────────
 
   function handleRetry() {
     setErrorMsg(null);
@@ -184,20 +188,28 @@ function SessionPage() {
     setPhase("permission");
   }
 
-  // ── Navigate to chat with real data ───────────────────────────────────────
+  // ── Session creation and navigation ───────────────────────────────────────
 
-  function goToChat() {
-    if (!result) return;
-    navigate({
-      to: "/chat",
-      search: {
-        emotion: result.emotion,
-        confidence: result.confidence,
-      },
-    });
+  async function handleContinue(emotion: string, confidence: number) {
+    setSessionCreating(true);
+    try {
+      const dbSession = await createSession(emotion, confidence);
+      navigate({
+        to: "/chat",
+        search: {
+          session_id: dbSession.id,
+          emotion: dbSession.initial_emotion,
+          confidence: dbSession.confidence,
+        },
+      });
+    } catch (err: any) {
+      toast.error(err.message || "Failed to create chat session.");
+    } finally {
+      setSessionCreating(false);
+    }
   }
 
-  // ── Secondary emotion bars (top 3 from probabilities, excl. winner) ───────
+  // ── Secondary emotion bars ───────────────────────────────────────────────
 
   const secondaryEmotions = result
     ? Object.entries(result.probabilities)
@@ -207,14 +219,19 @@ function SessionPage() {
         .map(([label, value]) => ({ label, value }))
     : [];
 
-  // ─────────────────────────────────────────────────────────────────────────
+  if (authChecking || !isAuthed) {
+    return (
+      <div className="min-h-screen flex items-center justify-center">
+        <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
+      </div>
+    );
+  }
 
   return (
     <div className="relative min-h-screen">
       <BackgroundFX />
       <Navbar />
 
-      {/* Hidden canvas for frame capture */}
       <canvas ref={canvasRef} className="hidden" />
 
       <main className="mx-auto max-w-6xl px-4 py-10 md:px-6">
@@ -233,12 +250,10 @@ function SessionPage() {
         </div>
 
         <div className="grid gap-6 lg:grid-cols-[1.15fr_0.85fr]">
-          {/* ── Camera / State panel ─────────────────────────────────────── */}
           <div className="glass rounded-3xl p-4 sm:p-6">
             <div className="relative aspect-[4/3] w-full overflow-hidden rounded-2xl bg-gradient-to-br from-white/[0.04] to-white/[0.01]">
               <ScanBorder active={phase === "analyzing" || phase === "countdown"} />
 
-              {/* Live video — always mounted, hidden when not needed */}
               <video
                 ref={videoRef}
                 muted
@@ -248,12 +263,11 @@ function SessionPage() {
                     ? "opacity-100"
                     : "opacity-0 pointer-events-none"
                 }`}
-                style={{ transform: "scaleX(-1)" }} // mirror for selfie feel
+                style={{ transform: "scaleX(-1)" }}
               />
 
               <div className="absolute inset-0 grid place-items-center">
                 <AnimatePresence mode="wait">
-                  {/* ── Permission request ── */}
                   {phase === "permission" && (
                     <motion.div
                       key="perm"
@@ -287,7 +301,6 @@ function SessionPage() {
                     </motion.div>
                   )}
 
-                  {/* ── Countdown overlay ── */}
                   {phase === "countdown" && (
                     <motion.div
                       key={`c-${count}`}
@@ -301,7 +314,6 @@ function SessionPage() {
                     </motion.div>
                   )}
 
-                  {/* ── Analyzing overlay ── */}
                   {(phase === "capturing" || phase === "analyzing") && (
                     <motion.div
                       key="an"
@@ -319,7 +331,6 @@ function SessionPage() {
                     </motion.div>
                   )}
 
-                  {/* ── Ready ── */}
                   {phase === "ready" && (
                     <motion.div
                       key="rd"
@@ -343,7 +354,6 @@ function SessionPage() {
                     </motion.div>
                   )}
 
-                  {/* ── Error / retry ── */}
                   {phase === "error" && (
                     <motion.div
                       key="err"
@@ -369,7 +379,6 @@ function SessionPage() {
                     </motion.div>
                   )}
 
-                  {/* ── Denied / skip ── */}
                   {phase === "denied" && (
                     <motion.div
                       key="dn"
@@ -385,21 +394,23 @@ function SessionPage() {
                         That's completely fine — you can start the conversation
                         without it.
                       </p>
-                      <Link
-                        to="/chat"
-                        search={{ emotion: "Neutral", confidence: 0 }}
+                      <Button
+                        disabled={sessionCreating}
+                        onClick={() => handleContinue("Neutral", 0)}
+                        className="mt-4 rounded-xl bg-[image:var(--gradient-primary)] text-primary-foreground shadow-[var(--shadow-glow)] hover:brightness-110"
                       >
-                        <Button className="mt-4 rounded-xl bg-[image:var(--gradient-primary)] text-primary-foreground shadow-[var(--shadow-glow)] hover:brightness-110">
-                          Continue to chat
-                        </Button>
-                      </Link>
+                        {sessionCreating ? (
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                        ) : (
+                          "Continue to chat"
+                        )}
+                      </Button>
                     </motion.div>
                   )}
                 </AnimatePresence>
               </div>
             </div>
 
-            {/* ── Detected emotion result card ── */}
             <AnimatePresence>
               {phase === "ready" && result && (
                 <motion.div
@@ -420,7 +431,6 @@ function SessionPage() {
                     />
                   </div>
 
-                  {/* Secondary probability bars */}
                   {secondaryEmotions.length > 0 && (
                     <div className="mt-4 space-y-2">
                       {secondaryEmotions.map((s) => (
@@ -444,10 +454,15 @@ function SessionPage() {
 
                   <div className="mt-4 flex justify-end">
                     <Button
-                      onClick={goToChat}
+                      disabled={sessionCreating}
+                      onClick={() => handleContinue(result.emotion, result.confidence)}
                       className="rounded-xl bg-[image:var(--gradient-primary)] text-primary-foreground shadow-[var(--shadow-glow)] hover:brightness-110"
                     >
-                      Continue to conversation{" "}
+                      {sessionCreating ? (
+                        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                      ) : (
+                        "Continue to conversation"
+                      )}{" "}
                       <ArrowRight className="ml-1.5 h-4 w-4" />
                     </Button>
                   </div>
@@ -456,7 +471,6 @@ function SessionPage() {
             </AnimatePresence>
           </div>
 
-          {/* ── Right panel — AI preview ────────────────────────────────── */}
           <div className="glass flex flex-col rounded-3xl p-5">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-3">
@@ -516,7 +530,6 @@ function SessionPage() {
               )}
             </div>
 
-            {/* Minimal input preview — disabled until ready */}
             <div className="mt-4">
               <div
                 className={`flex items-center gap-2 rounded-2xl border border-white/10 bg-white/[0.03] px-3 py-2 ${

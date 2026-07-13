@@ -21,7 +21,17 @@ class Settings(BaseSettings):
 
     # AI Services Configuration
     GEMINI_API_KEY: str = ""
+    GROQ_API_KEY: str = ""
     MODEL_PATH: str = "model/emotion_model.h5"
+
+    # Supabase Configuration
+    SUPABASE_URL: str = ""
+    SUPABASE_ANON_KEY: str = ""
+    SUPABASE_JWT_SECRET: str = ""
+
+    # Sarvam AI Configuration
+    SARVAM_API: str = ""
+
 
     # Emotion label mapping — index corresponds to the model's output neuron order.
     # IMPORTANT: This model has output shape (None, 6) — it was trained on a

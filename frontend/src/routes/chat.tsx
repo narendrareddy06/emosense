@@ -1,4 +1,4 @@
-import { createFileRoute, Link } from "@tanstack/react-router";
+import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { zodValidator } from "@tanstack/zod-adapter";
 import { z } from "zod";
 import { AnimatePresence, motion } from "framer-motion";
@@ -13,6 +13,7 @@ import {
   Sparkles,
   Wind,
   X,
+  Loader2,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BackgroundFX } from "@/components/emosense/BackgroundFX";
@@ -22,11 +23,14 @@ import { SummaryModal } from "@/components/emosense/SummaryModal";
 import { TypingIndicator } from "@/components/emosense/TypingIndicator";
 import { Button } from "@/components/ui/button";
 import { suggestionChips, type MockMessage } from "@/lib/mock-data";
-import { sendChat, ApiError, type HistoryMessage } from "@/lib/api";
+import { sendChat, endSession, getSessionDetails, transcribeVoice, ApiError, type EndSessionResult } from "@/lib/api";
+import { supabase } from "@/lib/supabase";
+import { toast } from "sonner";
 
 // ── Search param schema ────────────────────────────────────────────────────
 
 const chatSearchSchema = z.object({
+  session_id: z.string(),
   emotion: z.string().default("Neutral"),
   confidence: z.number().default(0),
 });
@@ -47,8 +51,6 @@ export const Route = createFileRoute("/chat")({
 
 const remindersIcon = { Droplets, Coffee, Wind } as const;
 
-// ── Helpers ────────────────────────────────────────────────────────────────
-
 function now() {
   return new Date().toLocaleTimeString([], {
     hour: "2-digit",
@@ -56,18 +58,24 @@ function now() {
   });
 }
 
-/** Convert internal MockMessage[] to the backend HistoryMessage[] format. */
-function toHistory(messages: MockMessage[]): HistoryMessage[] {
-  return messages.map((m) => ({
-    role: m.role === "assistant" ? "assistant" : "user",
-    content: m.content,
-  }));
-}
-
-// ── Component ─────────────────────────────────────────────────────────────
-
 function ChatPage() {
-  const { emotion, confidence } = Route.useSearch();
+  const navigate = useNavigate();
+  const { session_id, emotion, confidence } = Route.useSearch();
+  const [authChecking, setAuthChecking] = useState(true);
+  const [isAuthed, setIsAuthed] = useState(false);
+
+  // Protect route
+  useEffect(() => {
+    supabase.auth.getSession().then(({ data: { session } }) => {
+      if (!session) {
+        toast.info("Please sign in to access EmoSense chat.");
+        navigate({ to: "/auth" });
+      } else {
+        setIsAuthed(true);
+      }
+      setAuthChecking(false);
+    });
+  }, [navigate]);
 
   const [messages, setMessages] = useState<MockMessage[]>([]);
   const [draft, setDraft] = useState("");
@@ -75,10 +83,17 @@ function ChatPage() {
   const [summaryOpen, setSummaryOpen] = useState(false);
   const [seconds, setSeconds] = useState(0);
   const [greetingLoaded, setGreetingLoaded] = useState(false);
+  const [endingSession, setEndingSession] = useState(false);
+  const [insights, setInsights] = useState<EndSessionResult | null>(null);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const isSendingRef = useRef(false);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  
+  const [isRecording, setIsRecording] = useState(false);
+  const [isTranscribing, setIsTranscribing] = useState(false);
 
   // ── Session timer ──────────────────────────────────────────────────────
 
@@ -86,6 +101,59 @@ function ChatPage() {
     const id = setInterval(() => setSeconds((s) => s + 1), 1000);
     return () => clearInterval(id);
   }, []);
+
+  // ── Voice Recording (STT) ────────────────────────────────────────────────
+
+  const startRecording = async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mediaRecorder = new MediaRecorder(stream);
+      mediaRecorderRef.current = mediaRecorder;
+      audioChunksRef.current = [];
+
+      mediaRecorder.ondataavailable = (event) => {
+        if (event.data.size > 0) {
+          audioChunksRef.current.push(event.data);
+        }
+      };
+
+      mediaRecorder.onstop = async () => {
+        const audioBlob = new Blob(audioChunksRef.current, { type: "audio/wav" });
+        setIsTranscribing(true);
+        try {
+          const result = await transcribeVoice(audioBlob);
+          if (result.success && result.text) {
+            setDraft((prev) => (prev ? prev + " " + result.text : result.text));
+          }
+        } catch (err) {
+          toast.error("Failed to transcribe audio.");
+        } finally {
+          setIsTranscribing(false);
+        }
+      };
+
+      mediaRecorder.start();
+      setIsRecording(true);
+    } catch (err) {
+      toast.error("Microphone access denied or unavailable.");
+    }
+  };
+
+  const stopRecording = () => {
+    if (mediaRecorderRef.current && isRecording) {
+      mediaRecorderRef.current.stop();
+      mediaRecorderRef.current.stream.getTracks().forEach(track => track.stop());
+      setIsRecording(false);
+    }
+  };
+
+  const toggleRecording = () => {
+    if (isRecording) {
+      stopRecording();
+    } else {
+      startRecording();
+    }
+  };
 
   // ── Auto-scroll ────────────────────────────────────────────────────────
 
@@ -96,48 +164,63 @@ function ChatPage() {
     });
   }, [messages, isTyping]);
 
-  // ── Opening greeting from Gemini ───────────────────────────────────────
+  // ── Load history / Greeting from database ─────────────────────────────────
 
   useEffect(() => {
-    if (greetingLoaded) return;
+    if (!session_id || authChecking || !isAuthed) return;
 
-    async function loadGreeting() {
+    async function loadChat() {
       setIsTyping(true);
       try {
-        const result = await sendChat({
-          emotion,
-          confidence,
-          message: "__GREETING__",
-          history: [],
-        });
+        const details = await getSessionDetails(session_id);
+        
+        if (details.messages && details.messages.length > 0) {
+          const loaded: MockMessage[] = details.messages.map((m: any) => ({
+            id: m.id,
+            role: m.sender === "user" ? "user" : "assistant",
+            content: m.message,
+            timestamp: new Date(m.created_at).toLocaleTimeString([], {
+              hour: "2-digit",
+              minute: "2-digit",
+            }),
+          }));
+          setMessages(loaded);
+          setGreetingLoaded(true);
+        } else {
+          const result = await sendChat({
+            session_id,
+            emotion,
+            confidence,
+            message: "__GREETING__",
+          });
+          setMessages([
+            {
+              id: crypto.randomUUID(),
+              role: "assistant",
+              content: result.reply,
+              timestamp: now(),
+            },
+          ]);
+          setGreetingLoaded(true);
+        }
+      } catch (err) {
+        toast.error("Failed to load chat history. Using offline fallback.");
         setMessages([
           {
             id: crypto.randomUUID(),
             role: "assistant",
-            content: result.reply,
+            content: "Hello. I'm here to listen — take your time and share whatever's on your mind.",
             timestamp: now(),
           },
         ]);
-      } catch {
-        // Fallback greeting if Gemini fails
-        setMessages([
-          {
-            id: crypto.randomUUID(),
-            role: "assistant",
-            content:
-              "Hello. I'm here to listen — take your time and share whatever's on your mind.",
-            timestamp: now(),
-          },
-        ]);
+        setGreetingLoaded(true);
       } finally {
         setIsTyping(false);
-        setGreetingLoaded(true);
       }
     }
 
-    loadGreeting();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    loadChat();
+  }, [session_id, authChecking, isAuthed, emotion, confidence]);
 
   // ── Send a message ─────────────────────────────────────────────────────
 
@@ -159,15 +242,12 @@ function ChatPage() {
       setMessages((prev) => [...prev, userMsg]);
       setIsTyping(true);
 
-      // Build history including the message we just added (for full context)
-      const updatedHistory = toHistory([...messages, userMsg]);
-
       try {
         const result = await sendChat({
+          session_id,
           emotion,
           confidence,
           message: content,
-          history: updatedHistory,
         });
 
         setMessages((prev) => [
@@ -180,8 +260,7 @@ function ChatPage() {
           },
         ]);
       } catch (err) {
-        const isGeminiDown =
-          err instanceof ApiError && err.statusCode === 502;
+        const isGeminiDown = err instanceof ApiError && err.statusCode === 502;
         setMessages((prev) => [
           ...prev,
           {
@@ -196,12 +275,27 @@ function ChatPage() {
       } finally {
         setIsTyping(false);
         isSendingRef.current = false;
-        // Re-focus textarea after reply
         setTimeout(() => textareaRef.current?.focus(), 50);
       }
     },
-    [messages, emotion, confidence]
+    [session_id, emotion, confidence]
   );
+
+  // ── End Session & Generate Insights ──────────────────────────────────────
+
+  async function handleEndSession() {
+    setEndingSession(true);
+    try {
+      const result = await endSession(session_id);
+      setInsights(result);
+      setSummaryOpen(true);
+    } catch (err: any) {
+      toast.error(err.message || "Failed to generate reflection summary.");
+      setSummaryOpen(true);
+    } finally {
+      setEndingSession(false);
+    }
+  }
 
   // ── Derived values ─────────────────────────────────────────────────────
 
@@ -219,7 +313,13 @@ function ChatPage() {
 
   const canSend = draft.trim().length > 0 && !isTyping && greetingLoaded;
 
-  // ─────────────────────────────────────────────────────────────────────────
+  if (authChecking || !isAuthed) {
+    return (
+      <div className="min-h-screen flex items-center justify-center">
+        <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
+      </div>
+    );
+  }
 
   return (
     <div className="relative min-h-screen">
@@ -292,11 +392,18 @@ function ChatPage() {
             </div>
             <div className="flex items-center gap-2">
               <Button
-                onClick={() => setSummaryOpen(true)}
+                disabled={endingSession}
+                onClick={handleEndSession}
                 variant="outline"
                 className="h-8 rounded-lg border-white/10 bg-white/[0.03] text-xs text-foreground hover:bg-white/[0.06]"
               >
-                End session
+                {endingSession ? (
+                  <span className="flex items-center gap-1.5">
+                    <Loader2 className="h-3 w-3 animate-spin" /> Ending...
+                  </span>
+                ) : (
+                  "End session"
+                )}
               </Button>
             </div>
           </div>
@@ -361,10 +468,18 @@ function ChatPage() {
               </button>
               <button
                 type="button"
+                onClick={toggleRecording}
+                disabled={isTranscribing}
                 aria-label="Voice"
-                className="grid h-9 w-9 shrink-0 place-items-center rounded-xl text-muted-foreground hover:bg-white/5 hover:text-foreground"
+                className={`grid h-9 w-9 shrink-0 place-items-center rounded-xl text-muted-foreground transition-colors ${
+                  isRecording 
+                    ? "bg-red-500/20 text-red-500 hover:bg-red-500/30 animate-pulse" 
+                    : isTranscribing
+                    ? "opacity-50 cursor-not-allowed"
+                    : "hover:bg-white/5 hover:text-foreground"
+                }`}
               >
-                <Mic className="h-4 w-4" />
+                {isTranscribing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Mic className="h-4 w-4" />}
               </button>
               <textarea
                 ref={textareaRef}
@@ -405,7 +520,7 @@ function ChatPage() {
                 <Sparkles className="h-3 w-3 text-[color:var(--accent)]" />{" "}
                 Current session
               </div>
-              <Stat label="Facial expression" value={emotion} />
+              <Stat label="Initial expression" value={emotion} />
               <Stat label="Conversation mood" value={mood} />
               <Stat label="Duration" value={duration} />
             </div>
@@ -464,13 +579,13 @@ function ChatPage() {
         </aside>
       </div>
 
-      {/* Summary modal */}
       <SummaryModal
         open={summaryOpen}
         onClose={() => setSummaryOpen(false)}
         onRestart={() => (window.location.href = "/session")}
         emotion={{ label: emotion, confidence: confidence / 100 }}
         duration={duration}
+        insights={insights}
       />
     </div>
   );
